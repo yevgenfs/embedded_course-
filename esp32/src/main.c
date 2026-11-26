@@ -32,7 +32,26 @@ static pcnt_unit_handle_t pcnt_unit;
 /* ---------- servo (LEDC) ---------- */
 static void servo_init(void)
 {
+    ledc_timer_config_t timer =
+        {
+            .speed_mode = LEDC_LOW_SPEED_MODE,
+            .duty_resolution = LEDC_TIMER_14_BIT,
+            .timer_num = LEDC_TIMER_0,
+            .freq_hz = SERVO_FREQ_HZ,
+            .clk_cfg = LEDC_AUTO_CLK,
+    };
 
+    ESP_ERROR_CHECK(ledc_timer_config(&timer));
+
+    ledc_channel_config_t ch = {
+        .gpio_num = SERVO_GPIO,
+        .speed_mode = LEDC_LOW_SPEED_MODE,
+        .channel = LEDC_CHANNEL_0,
+        .timer_sel = LEDC_TIMER_0,
+        .duty = 0,
+        .hpoint = 0,
+    };
+    ESP_ERROR_CHECK(ledc_channel_config(&ch));
 }
 
 /* Set servo angle 0..180 deg */
@@ -47,13 +66,40 @@ static void set_servo_angle(uint32_t angle)
                         ((SERVO_MAX_US - SERVO_MIN_US) * angle) / SERVO_MAX_ANGLE;
     uint32_t duty = (pulse_us * SERVO_DUTY_MAX) / SERVO_PERIOD_US;
 
-//
+    ESP_ERROR_CHECK(ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0, duty));
+    ESP_ERROR_CHECK(ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_0));
 }
 
 /* ---------- encoder (PCNT hardware quadrature, counts both edges of A and B) ---------- */
 static void encoder_init(void)
 {
+    pcnt_unit_config_t unit_cfg = {
+        .high_limit = 32767,
+        .low_limit = -32768,
+    };
+    ESP_ERROR_CHECK(pcnt_new_unit(&unit_cfg, &pcnt_unit));
 
+    pcnt_glitch_filter_config_t filter = {.max_glitch_ns = 10000};
+    ESP_ERROR_CHECK(pcnt_unit_set_glitch_filter(pcnt_unit, &filter));
+
+    pcnt_channel_handle_t chan_a, chan_b;
+    pcnt_chan_config_t cfg_a = {.edge_gpio_num = ENC_A_GPIO, .level_gpio_num = ENC_B_GPIO};
+    pcnt_chan_config_t cfg_b = {.edge_gpio_num = ENC_B_GPIO, .level_gpio_num = ENC_A_GPIO};
+    ESP_ERROR_CHECK(pcnt_new_channel(pcnt_unit, &cfg_a, &chan_a));
+    ESP_ERROR_CHECK(pcnt_new_channel(pcnt_unit, &cfg_b, &chan_b));
+
+    ESP_ERROR_CHECK(pcnt_channel_set_edge_action(chan_a, PCNT_CHANNEL_EDGE_ACTION_DECREASE, PCNT_CHANNEL_EDGE_ACTION_INCREASE));
+    ESP_ERROR_CHECK(pcnt_channel_set_level_action(chan_a, PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_INVERSE));
+
+    ESP_ERROR_CHECK(pcnt_channel_set_edge_action(chan_b, PCNT_CHANNEL_EDGE_ACTION_INCREASE, PCNT_CHANNEL_EDGE_ACTION_DECREASE));
+    ESP_ERROR_CHECK(pcnt_channel_set_level_action(chan_b, PCNT_CHANNEL_LEVEL_ACTION_KEEP, PCNT_CHANNEL_LEVEL_ACTION_INVERSE));
+
+    gpio_set_pull_mode(ENC_A_GPIO, GPIO_PULLUP_ONLY);
+    gpio_set_pull_mode(ENC_B_GPIO, GPIO_PULLUP_ONLY);
+
+    ESP_ERROR_CHECK(pcnt_unit_enable(pcnt_unit));
+    ESP_ERROR_CHECK(pcnt_unit_clear_count(pcnt_unit));
+    ESP_ERROR_CHECK(pcnt_unit_start(pcnt_unit));
 }
 
 void app_main(void)
