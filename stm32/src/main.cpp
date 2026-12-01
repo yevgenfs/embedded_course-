@@ -8,28 +8,39 @@
 #define ENC_PORT GPIOB
 #define ENC_A_PIN GPIO_PIN_6 /* TIM4_CH1, AF2 */
 #define ENC_B_PIN GPIO_PIN_7 /* TIM4_CH2, AF2 */
+/* USART2: PA2 = TX, PA3 = RX (AF7) */
 
 /* ---------- servo PWM: 50 Hz, pulse in microseconds ---------- */
 #define SERVO_FREQ_HZ 50U
 #define TIM_TICK_HZ 1000000U /* 16 MHz / PSC 16 = 1 MHz -> 1 tick = 1 us */
 #define PWM_PSC 16U
-#define PWM_ARR (TIM_TICK_HZ / SERVO_FREQ_HZ - 1U) /* 20000 - 1 = 20 ms */
+#define PWM_ARR (TIM_TICK_HZ / SERVO_FREQ_HZ - 1U) /* 20 ms */
 
 #define SERVO_MIN_US 500U  /* pulse for 0 deg   */
 #define SERVO_MAX_US 2400U /* pulse for 180 deg */
-#define SERVO_MAX_ANGLE 180U
+#define SERVO_MAX_ANGLE 180
 
 /* ---------- encoder ---------- */
 #define ENC_COUNTS_PER_DETENT 4 /* EC11: 4 counts per click (use 2 if it skips) */
 #define ENC_DEG_PER_DETENT 5    /* servo degrees per click */
-#define ENC_MAX_COUNTS ((SERVO_MAX_ANGLE / ENC_DEG_PER_DETENT) * ENC_COUNTS_PER_DETENT)
 
 /* ---------- globals ---------- */
 TIM_HandleTypeDef htim2;
 TIM_HandleTypeDef htim4;
 UART_HandleTypeDef huart2;
 
-/* ---------- helpers ---------- */
+static int g_angle = SERVO_MAX_ANGLE / 2;
+
+/* UART RX (filled in interrupt) */
+static uint8_t rx_byte;
+static int rx_num = 0;
+static bool rx_has_digit = false;
+static volatile int uart_angle = -1; /* -1 = nothing received */
+
+/* UART TX (sent in interrupt) */
+static uint8_t tx_buf[64];
+
+/* ---------- init ---------- */
 
 static void GPIO_Init(void)
 {
@@ -46,15 +57,15 @@ static void GPIO_Init(void)
     g.Alternate = GPIO_AF1_TIM2;
     HAL_GPIO_Init(SERVO_PORT, &g);
 
-    /* USART2 TX */
-    g.Pin = GPIO_PIN_2;
+    /* USART2 TX (PA2) + RX (PA3) */
+    g.Pin = GPIO_PIN_2 | GPIO_PIN_3;
     g.Mode = GPIO_MODE_AF_PP;
     g.Pull = GPIO_PULLUP;
     g.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
     g.Alternate = GPIO_AF7_USART2;
     HAL_GPIO_Init(GPIOA, &g);
 
-    /* Encoder A/B: timer inputs with pull-ups (encoder common goes to GND) */
+    /* Encoder A/B */
     g.Pin = ENC_A_PIN | ENC_B_PIN;
     g.Mode = GPIO_MODE_AF_PP;
     g.Pull = GPIO_PULLUP;
@@ -65,17 +76,7 @@ static void GPIO_Init(void)
 
 static void UART2_Init(void)
 {
-    __HAL_RCC_USART2_CLK_ENABLE();
 
-    huart2.Instance = USART2;
-    huart2.Init.BaudRate = 115200;
-    huart2.Init.WordLength = UART_WORDLENGTH_8B;
-    huart2.Init.StopBits = UART_STOPBITS_1;
-    huart2.Init.Parity = UART_PARITY_NONE;
-    huart2.Init.Mode = UART_MODE_TX;
-    huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
-    huart2.Init.OverSampling = UART_OVERSAMPLING_16;
-    HAL_UART_Init(&huart2);
 }
 
 static void TIM2_Init(void)
@@ -83,16 +84,16 @@ static void TIM2_Init(void)
     __HAL_RCC_TIM2_CLK_ENABLE();
 
     htim2.Instance = TIM2;
-    htim2.Init.Prescaler = PWM_PSC - 1; /* 1 MHz tick */
+    htim2.Init.Prescaler = PWM_PSC - 1;
     htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
-    htim2.Init.Period = PWM_ARR; /* 20 ms period = 50 Hz */
+    htim2.Init.Period = PWM_ARR;
     htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
     htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
     HAL_TIM_PWM_Init(&htim2);
 
     TIM_OC_InitTypeDef oc = {0};
     oc.OCMode = TIM_OCMODE_PWM1;
-    oc.Pulse = (SERVO_MIN_US + SERVO_MAX_US) / 2U; /* start at center */
+    oc.Pulse = (SERVO_MIN_US + SERVO_MAX_US) / 2U;
     oc.OCPolarity = TIM_OCPOLARITY_HIGH;
     oc.OCFastMode = DISABLE;
     HAL_TIM_PWM_ConfigChannel(&htim2, &oc, TIM_CHANNEL_2);
@@ -100,7 +101,6 @@ static void TIM2_Init(void)
     HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_2);
 }
 
-/* TIM4 in hardware quadrature encoder mode (counts on both edges of A and B) */
 static void TIM4_Encoder_Init(void)
 {
     __HAL_RCC_TIM4_CLK_ENABLE();
@@ -124,22 +124,25 @@ static void TIM4_Encoder_Init(void)
     e.IC2Filter = 15;
 
     HAL_TIM_Encoder_Init(&htim4, &e);
-
     HAL_TIM_Encoder_Start(&htim4, TIM_CHANNEL_ALL);
 }
 
 /* Set servo angle 0..180 deg */
-static void set_servo_angle(uint32_t angle)
+static void set_angle(int angle)
 {
+    if (angle < 0)
+    {
+        angle = 0;
+    }
     if (angle > SERVO_MAX_ANGLE)
     {
         angle = SERVO_MAX_ANGLE;
     }
+    g_angle = angle;
 
     uint32_t pulse_us = SERVO_MIN_US +
-                        ((SERVO_MAX_US - SERVO_MIN_US) * angle) / SERVO_MAX_ANGLE;
-
-    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, pulse_us); /* 1 tick = 1 us */
+                        ((SERVO_MAX_US - SERVO_MIN_US) * (uint32_t)angle) / SERVO_MAX_ANGLE;
+    __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_2, pulse_us);
 }
 
 void Error_Handler(void);
@@ -152,39 +155,44 @@ int main(void)
     TIM2_Init();
     TIM4_Encoder_Init();
 
-    setvbuf(stdout, NULL, _IONBF, 0); /* no buffering: text appears immediately */
+    setvbuf(stdout, NULL, _IONBF, 0);
 
-    int32_t pos = ENC_MAX_COUNTS / 2;
     uint16_t last_cnt = (uint16_t)__HAL_TIM_GET_COUNTER(&htim4);
+    int enc_accum = 0;
     int last_angle = -1;
 
-    printf("Encoder servo control started\r\n");
+    printf("Send angle 0-180 + Enter, or turn the encoder\r\n");
 
     while (1)
     {
+        /* angle received over UART */
+        if (uart_angle >= 0)
+        {
+            set_angle(uart_angle);
+            uart_angle = -1;
+            enc_accum = 0;
+        }
 
+        /* encoder */
         uint16_t cnt = (uint16_t)__HAL_TIM_GET_COUNTER(&htim4);
-        int16_t delta = (uint16_t)(cnt - last_cnt);
+        enc_accum += (int16_t)(uint16_t)(cnt - last_cnt);
         last_cnt = cnt;
 
-        pos += delta;
-
-        if (0 > pos)
+        while (enc_accum >= ENC_COUNTS_PER_DETENT)
         {
-            pos = 0;
+            enc_accum -= ENC_COUNTS_PER_DETENT;
+            set_angle(g_angle + ENC_DEG_PER_DETENT);
         }
-        if (ENC_MAX_COUNTS < (uint32_t)pos)
+        while (enc_accum <= -ENC_COUNTS_PER_DETENT)
         {
-            pos = ENC_MAX_COUNTS;
+            enc_accum += ENC_COUNTS_PER_DETENT;
+            set_angle(g_angle - ENC_DEG_PER_DETENT);
         }
 
-        int angle = (int)((pos * ENC_DEG_PER_DETENT) / ENC_COUNTS_PER_DETENT);
-
-        if (angle != last_angle)
+        if (g_angle != last_angle)
         {
-            last_angle = angle;
-            set_servo_angle((uint32_t)angle);
-            printf("enc=%3ld  angle=%3d deg\r\n", (long)pos, angle);
+            last_angle = g_angle;
+            printf("angle=%3d deg\r\n", g_angle);
         }
 
         HAL_Delay(5);
@@ -195,20 +203,54 @@ int main(void)
 extern "C"
 {
 #endif
-    /* ---------------- Interrupt handlers ---------------- */
-
     void SysTick_Handler(void)
     {
         HAL_IncTick();
     }
 
+    void USART2_IRQHandler(void)
+    {
+        HAL_UART_IRQHandler(&huart2);
+    }
+
+    /* one byte received: collect digits, Enter = angle is complete */
+    void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+    {
+
+    }
+
+    /* after an error (e.g. overrun) restart receiving */
+    void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
+    {
+
+    }
+
+    /* printf -> UART in interrupt mode (waits only if previous send is still running) */
     int _write(int fd, char *ptr, int len)
     {
         (void)fd;
-        HAL_UART_Transmit(&huart2, (uint8_t *)ptr, (uint16_t)len, HAL_MAX_DELAY);
+        int sent = 0;
+
+        while (sent < len)
+        {
+            int n = len - sent;
+            if (n > (int)sizeof(tx_buf))
+            {
+                n = (int)sizeof(tx_buf);
+            }
+
+            while (huart2.gState != HAL_UART_STATE_READY)
+            {
+            }
+            for (int i = 0; i < n; i++)
+            {
+                tx_buf[i] = (uint8_t)ptr[sent + i];
+            }
+            HAL_UART_Transmit_IT(&huart2, tx_buf, (uint16_t)n);
+            sent += n;
+        }
         return len;
     }
-
 #ifdef __cplusplus
 }
 #endif
