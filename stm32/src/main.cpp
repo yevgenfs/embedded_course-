@@ -76,7 +76,23 @@ static void GPIO_Init(void)
 
 static void UART2_Init(void)
 {
+    __HAL_RCC_USART2_CLK_ENABLE();
 
+    huart2.Instance = USART2;
+    huart2.Init.BaudRate = 115200;
+    huart2.Init.WordLength = UART_WORDLENGTH_8B;
+    huart2.Init.StopBits = UART_STOPBITS_1;
+    huart2.Init.Parity = UART_PARITY_NONE;
+    huart2.Init.Mode = UART_MODE_TX_RX;
+    huart2.Init.OverSampling = UART_OVERSAMPLING_16;
+    huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+
+    HAL_UART_Init(&huart2);
+
+    HAL_NVIC_SetPriority(USART2_IRQn, 1, 0);
+    HAL_NVIC_EnableIRQ(USART2_IRQn);
+
+    HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
 }
 
 static void TIM2_Init(void)
@@ -216,13 +232,34 @@ extern "C"
     /* one byte received: collect digits, Enter = angle is complete */
     void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
     {
+        if (USART2 == huart->Instance)
+        {
+            if (rx_byte >= '0' && rx_byte <= '9')
+            {
+                rx_num = rx_num * 10 + (rx_byte - '0');
+                rx_has_digit = true;
+            }
+            else if (rx_byte == '\r' && rx_byte == '\n')
+            {
+                if (rx_has_digit)
+                {
+                    uart_angle = rx_num;
+                }
+                rx_num = 0;
+                rx_has_digit = false;
+            }
 
+            HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
+        }
     }
 
     /* after an error (e.g. overrun) restart receiving */
     void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
     {
-
+        if (USART2 == huart->Instance)
+        {
+            HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
+        }
     }
 
     /* printf -> UART in interrupt mode (waits only if previous send is still running) */
