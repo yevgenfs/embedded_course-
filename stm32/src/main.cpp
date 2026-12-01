@@ -33,8 +33,8 @@ static int g_angle = SERVO_MAX_ANGLE / 2;
 
 /* UART RX (filled in interrupt) */
 static uint8_t rx_byte;
-static int rx_num = 0;
-static bool rx_has_digit = false;
+static volatile int rx_num = 0;
+static volatile bool rx_has_digit = false;
 static volatile int uart_angle = -1; /* -1 = nothing received */
 
 /* UART TX (sent in interrupt) */
@@ -239,7 +239,7 @@ extern "C"
                 rx_num = rx_num * 10 + (rx_byte - '0');
                 rx_has_digit = true;
             }
-            else if (rx_byte == '\r' && rx_byte == '\n')
+            else if (rx_byte == '\r' || rx_byte == '\n')
             {
                 if (rx_has_digit)
                 {
