@@ -84,7 +84,24 @@ static void UART2_Init(void)
 
 static void I2C1_Init(void)
 {
+    __HAL_RCC_I2C1_CLK_ENABLE();
+    hi2c1.Instance = I2C1;
+    hi2c1.Init.ClockSpeed = I2C_SPEED_HZ;
+    hi2c1.Init.DutyCycle = I2C_DUTYCYCLE_2;
+    hi2c1.Init.OwnAddress1 = 0;
+    hi2c1.Init.OwnAddress2 = 0;
+    hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+    hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+    hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+    hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
 
+    HAL_I2C_Init(&hi2c1);
+
+    HAL_NVIC_SetPriority(I2C1_EV_IRQn, 2, 0);
+    HAL_NVIC_EnableIRQ(I2C1_EV_IRQn);
+
+    HAL_NVIC_SetPriority(I2C1_ER_IRQn, 2, 0);
+    HAL_NVIC_EnableIRQ(I2C1_ER_IRQn);
 }
 
 /* ---------- I2C scanner ---------- */
@@ -105,7 +122,17 @@ static bool i2c_probe(uint8_t addr)
         return false;
     }
 
+    uint32_t start = HAL_GetTick();
 
+    while (!i2c_done)
+    {
+        if ((HAL_GetTick() - start) > I2C_PROBE_TIMEOUT_MS)
+        {
+            HAL_I2C_DeInit(&hi2c1);
+            HAL_I2C_Init(&hi2c1);
+            return false;
+        }
+    }
 
     return i2c_ack;
 }
@@ -116,7 +143,14 @@ static void i2c_scan(void)
 
     printf("Scanning I2C1 (0x%02X-0x%02X)...\r\n", I2C_FIRST_ADDR, I2C_LAST_ADDR);
 
-    
+    for (uint8_t addr = I2C_FIRST_ADDR; addr <= I2C_LAST_ADDR; addr++)
+    {
+        if (i2c_probe(addr))
+        {
+            found++;
+            printf("found device at 0x%02X \n", addr);
+        }
+    }
 
     if (found == 0)
     {
@@ -207,7 +241,7 @@ extern "C"
     {
         if (huart->Instance == USART2)
         {
-            if (rx_byte == '\r' || rx_byte == 'n')
+            if (rx_byte == '\r' || rx_byte == '\n')
             {
                 if (cmd_len > 0 && !cmd_pending)
                 {
