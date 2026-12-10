@@ -131,7 +131,25 @@ static void UART2_Init(void)
 
 static void SPI1_Init(void)
 {
+    __HAL_RCC_SPI1_CLK_ENABLE();
 
+    hspi1.Instance = SPI1;
+    hspi1.Init.Mode = SPI_MODE_MASTER;
+    hspi1.Init.Direction = SPI_DIRECTION_1LINE;
+    hspi1.Init.DataSize = SPI_DATASIZE_8BIT;
+    hspi1.Init.CLKPolarity = SPI_POLARITY_LOW;
+    hspi1.Init.CLKPhase = SPI_PHASE_1EDGE;
+    hspi1.Init.NSS = SPI_NSS_SOFT;
+    hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_32;
+    hspi1.Init.FirstBit = SPI_FIRSTBIT_MSB;
+    hspi1.Init.TIMode = SPI_TIMODE_DISABLE;
+    hspi1.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
+    hspi1.Init.CRCPolynomial = 1;
+
+    HAL_SPI_Init(&hspi1);
+
+    HAL_NVIC_SetPriority(SPI1_IRQn, 2, 0);
+    HAL_NVIC_EnableIRQ(SPI1_IRQn);
 }
 
 /* ====================== обмін по SPI ====================== */
@@ -141,16 +159,25 @@ static void SPI1_Init(void)
 static bool spi_frame(uint8_t *tx, uint8_t *rx)
 {
     spi_state = SPI_XFER_BUSY; /* ДО запуску, бо переривання може спрацювати одразу */
+    HAL_GPIO_WritePin(CS_PORT, CS_PIN, GPIO_PIN_RESET);
 
-    
+    if (HAL_SPI_TransmitReceive_IT(&hspi1, tx, rx, FRAME_LEN) != HAL_OK)
+    {
+        HAL_GPIO_WritePin(CS_PORT, CS_PIN, GPIO_PIN_RESET);
+        return false;
+    }
 
     uint32_t start = HAL_GetTick();
+
     while (spi_state == SPI_XFER_BUSY)
     {
         if ((HAL_GetTick() - start) > SPI_TIMEOUT_MS)
         {
-
+            HAL_SPI_Abort(&hspi1);
+            HAL_GPIO_WritePin(CS_PORT, CS_PIN, GPIO_PIN_RESET);
+            return false;
         }
+
         __WFI();
     }
     return (spi_state == SPI_XFER_OK);
@@ -163,11 +190,27 @@ static bool sensor_command(uint8_t cmd, uint16_t *value)
     uint8_t tx[FRAME_LEN] = {cmd, 0, 0, 0};
     uint8_t rx[FRAME_LEN] = {0};
 
+    if (!spi_frame(tx, rx))
+    {
+        return false;
+    }
+    HAL_Delay(SLAVE_PREPARE_MS);
+
+    tx[0] = CMD_NOP;
+
+    if (!spi_frame(tx, rx))
+    {
+        return false;
+    }
+    HAL_Delay(SLAVE_PREPARE_MS);
+
     if (rx[0] != cmd || rx[3] != (uint8_t)(rx[0] ^ rx[1] ^ rx[2] ^ 0xA5))
     {
         return false;
     }
 
+    *value = (uint16_t)((rx[1] << 8) | rx[2]);
+    return true;
 }
 
 /* ====================== програма ====================== */
