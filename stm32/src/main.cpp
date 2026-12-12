@@ -1,81 +1,46 @@
 /*
- * STM32F411 (Black Pill) + HAL
- * SPI master: раз на секунду запитує температуру в ESP32 (емулятор датчика,
- * SPI slave) і виводить її в UART.
+ * STM32F411 (Black Pill) + HAL: ADC + DMA demo
  *
- * Як це працює:
- *   1. Раз на секунду SysTick ставить прапорець update_due.
- *   2. main() надсилає по SPI команду, чекає, поки slave підготує відповідь,
- *      і другим кадром забирає її.
- *   3. Обмін по SPI виконується в перериваннях (HAL_SPI_TransmitReceive_IT).
- *   4. Температура друкується в UART (115200 8N1).
- *      Команда get-log повторно виводить останнє значення.
+ * ADC1 continuously scans three channels:
+ *   - potentiometer on PA1
+ *   - internal temperature sensor
+ *   - internal reference voltage (VREFINT)
  *
- * Протокол (кожен кадр 4 байти, CS низький на весь кадр):
- *   кадр 1: master -> [CMD, 0, 0, 0]
- *   кадр 2: master -> [NOP, 0, 0, 0]
- *           slave  -> [CMD, DATA_H, DATA_L, CRC]
- *   CRC = CMD ^ DATA_H ^ DATA_L ^ 0xA5
- *
- * Піни:
- *   USART2: PA2 = TX, PA3 = RX (AF7)
- *   SPI1:   PA4 = CS (звичайний вихід), PA5 = SCK, PA6 = MISO, PA7 = MOSI (AF5)
+ * DMA2 copies every result into a circular buffer without the CPU.
+ * The CPU is interrupted only when half of the buffer is full: it processes
+ * that half while DMA keeps filling the other one.
+ * The log is sent to the UART by DMA too (PA2 = TX, 115200 8N1).
  */
 
 #include "stm32f4xx_hal.h"
 #include <stdbool.h>
 #include <stdio.h>
-#include <string.h>
 
-/* ====================== налаштування ====================== */
+#define CHANNELS 3        /* pot, temperature, VREFINT */
+#define FRAMES_PER_HALF 32
+#define ADC_BUF_LEN (2 * FRAMES_PER_HALF * CHANNELS)
+#define LOG_PERIOD_MS 1000U
 
-/* Команди (мають збігатися з кодом ESP32) */
-#define CMD_NOP 0x00       /* нічого не робити, лише забрати відповідь */
-#define CMD_READ_TEMP 0x01 /* температура в сотих долях °C, int16 */
-#define CMD_READ_ID 0x02   /* ідентифікатор датчика */
+/* Factory calibration values, measured at VDDA = 3.3 V */
+#define VREFINT_CAL (*(const uint16_t *)0x1FFF7A2A)
+#define TS_CAL_30C (*(const uint16_t *)0x1FFF7A2C)
+#define TS_CAL_110C (*(const uint16_t *)0x1FFF7A2E)
 
-#define FRAME_LEN 4
-#define SENSOR_ID 0x0032
-
-#define CS_PORT GPIOA
-#define CS_PIN GPIO_PIN_4
-
-#define SPI_TIMEOUT_MS 50U  /* максимальний час передачі кадру */
-#define SLAVE_PREPARE_MS 5U /* пауза, щоб slave встиг підготувати відповідь */
-#define UPDATE_PERIOD_MS 1000U
-#define CMD_BUF_LEN 48 /* максимальна довжина команди з UART */
-
-/* ====================== глобальні змінні ====================== */
-
+ADC_HandleTypeDef hadc1;
+DMA_HandleTypeDef hdma_adc1;
 UART_HandleTypeDef huart2;
-SPI_HandleTypeDef hspi1;
+DMA_HandleTypeDef hdma_usart2_tx;
 
-/* --- прийом по UART (заповнюється в перериванні) --- */
-static uint8_t rx_byte;
-static char cmd_buf[CMD_BUF_LEN];
-static uint8_t cmd_len = 0;
-static char cmd_ready[CMD_BUF_LEN];
-static volatile bool cmd_pending = false;
+static uint16_t adc_buf[ADC_BUF_LEN]; /* written by DMA */
+static volatile bool half_ready = false;
+static volatile bool full_ready = false;
+static volatile uint32_t adc_errors = 0;
 
-/* --- передача по UART --- */
-static uint8_t tx_buf[64];
+static char log_buf[160]; /* read by DMA */
 
-/* --- стан поточної передачі SPI (змінюється в перериваннях) --- */
-enum
-{
-    SPI_XFER_BUSY,
-    SPI_XFER_OK,
-    SPI_XFER_FAIL
-};
-static volatile uint8_t spi_state = SPI_XFER_OK;
+void Error_Handler(void);
 
-static volatile bool update_due = false;
-
-/* Останнє успішно прийняте значення (для get-log) */
-static bool last_valid = false;
-static int16_t last_temp_c100 = 0;
-
-/* ====================== ініціалізація периферії ====================== */
+/* ====================== init ====================== */
 
 static void GPIO_Init(void)
 {
@@ -83,30 +48,24 @@ static void GPIO_Init(void)
 
     GPIO_InitTypeDef g = {0};
 
-    /* USART2: PA2 = TX, PA3 = RX */
-    g.Pin = GPIO_PIN_2 | GPIO_PIN_3;
+    /* PA1: analog input (potentiometer) */
+    g.Pin = GPIO_PIN_1;
+    g.Mode = GPIO_MODE_ANALOG;
+    g.Pull = GPIO_NOPULL;
+    HAL_GPIO_Init(GPIOA, &g);
+
+    /* PA2: USART2 TX */
+    g.Pin = GPIO_PIN_2;
     g.Mode = GPIO_MODE_AF_PP;
     g.Pull = GPIO_PULLUP;
     g.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
     g.Alternate = GPIO_AF7_USART2;
     HAL_GPIO_Init(GPIOA, &g);
+}
 
-    /* SPI1: PA5 = SCK, PA6 = MISO, PA7 = MOSI */
-    g.Pin = GPIO_PIN_5 | GPIO_PIN_6 | GPIO_PIN_7;
-    g.Mode = GPIO_MODE_AF_PP;
-    g.Pull = GPIO_NOPULL;
-    g.Speed = GPIO_SPEED_FREQ_HIGH;
-    g.Alternate = GPIO_AF5_SPI1;
-    HAL_GPIO_Init(GPIOA, &g);
+static void DMA_Init(void)
+{
 
-    g.Pin = CS_PIN;
-    g.Mode = GPIO_MODE_OUTPUT_PP;
-    g.Pull = GPIO_NOPULL;
-    g.Speed = GPIO_SPEED_FREQ_HIGH;
-    g.Alternate = 0;
-    HAL_GPIO_Init(CS_PORT, &g);
-    /* CS: спочатку виставляємо високий рівень (slave не вибраний) */
-    HAL_GPIO_WritePin(CS_PORT, CS_PIN, GPIO_PIN_SET);
 }
 
 static void UART2_Init(void)
@@ -118,186 +77,146 @@ static void UART2_Init(void)
     huart2.Init.WordLength = UART_WORDLENGTH_8B;
     huart2.Init.StopBits = UART_STOPBITS_1;
     huart2.Init.Parity = UART_PARITY_NONE;
-    huart2.Init.Mode = UART_MODE_TX_RX;
+    huart2.Init.Mode = UART_MODE_TX;
     huart2.Init.HwFlowCtl = UART_HWCONTROL_NONE;
     huart2.Init.OverSampling = UART_OVERSAMPLING_16;
-    HAL_UART_Init(&huart2);
+    if (HAL_UART_Init(&huart2) != HAL_OK)
+    {
+        Error_Handler();
+    }
 
-    HAL_NVIC_SetPriority(USART2_IRQn, 1, 0);
+    HAL_NVIC_SetPriority(USART2_IRQn, 2, 0);
     HAL_NVIC_EnableIRQ(USART2_IRQn);
-
-    HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
 }
 
-static void SPI1_Init(void)
+static void add_channel(uint32_t channel, uint32_t rank)
 {
-    __HAL_RCC_SPI1_CLK_ENABLE();
-
-    hspi1.Instance = SPI1;
-    hspi1.Init.Mode = SPI_MODE_MASTER;
-    hspi1.Init.Direction = SPI_DIRECTION_2LINES;
-    hspi1.Init.DataSize = SPI_DATASIZE_8BIT;
-    hspi1.Init.CLKPolarity = SPI_POLARITY_LOW;
-    hspi1.Init.CLKPhase = SPI_PHASE_1EDGE;
-    hspi1.Init.NSS = SPI_NSS_SOFT;
-    hspi1.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_32;
-    hspi1.Init.FirstBit = SPI_FIRSTBIT_MSB;
-    hspi1.Init.TIMode = SPI_TIMODE_DISABLE;
-    hspi1.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
-    hspi1.Init.CRCPolynomial = 1;
-
-    HAL_SPI_Init(&hspi1);
-
-    HAL_NVIC_SetPriority(SPI1_IRQn, 2, 0);
-    HAL_NVIC_EnableIRQ(SPI1_IRQn);
+    ADC_ChannelConfTypeDef c = {0};
+    c.Channel = channel;
+    c.Rank = rank;
+    c.SamplingTime = ADC_SAMPLETIME_480CYCLES; /* internal sensors need >= 10 us */
+    if (HAL_ADC_ConfigChannel(&hadc1, &c) != HAL_OK)
+    {
+        Error_Handler();
+    }
 }
 
-/* ====================== обмін по SPI ====================== */
-
-/* Передає й одночасно приймає один кадр у режимі переривань.
-   Поки передача триває, процесор спить у __WFI(). */
-static bool spi_frame(uint8_t *tx, uint8_t *rx)
+static void ADC1_Init(void)
 {
-    spi_state = SPI_XFER_BUSY; /* ДО запуску, бо переривання може спрацювати одразу */
-    HAL_GPIO_WritePin(CS_PORT, CS_PIN, GPIO_PIN_RESET);
+    __HAL_RCC_ADC1_CLK_ENABLE();
 
-    if (HAL_SPI_TransmitReceive_IT(&hspi1, tx, rx, FRAME_LEN) != HAL_OK)
+    hadc1.Instance = ADC1;
+    hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4; /* 16 MHz / 4 = 4 MHz */
+    hadc1.Init.Resolution = ADC_RESOLUTION_12B;
+    hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+    hadc1.Init.ScanConvMode = ENABLE;       /* all channels one after another */
+    hadc1.Init.ContinuousConvMode = ENABLE; /* never stop */
+    hadc1.Init.DiscontinuousConvMode = DISABLE;
+    hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
+    hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
+    hadc1.Init.NbrOfConversion = CHANNELS;
+    hadc1.Init.DMAContinuousRequests = ENABLE; /* needed for circular DMA */
+    hadc1.Init.EOCSelection = ADC_EOC_SEQ_CONV;
+    if (HAL_ADC_Init(&hadc1) != HAL_OK)
     {
-        HAL_GPIO_WritePin(CS_PORT, CS_PIN, GPIO_PIN_RESET);
-        return false;
+        Error_Handler();
     }
 
-    uint32_t start = HAL_GetTick();
+    add_channel(ADC_CHANNEL_1, 1);
+    add_channel(ADC_CHANNEL_TEMPSENSOR, 2);
+    add_channel(ADC_CHANNEL_VREFINT, 3);
 
-    while (spi_state == SPI_XFER_BUSY)
-    {
-        if ((HAL_GetTick() - start) > SPI_TIMEOUT_MS)
-        {
-            HAL_SPI_Abort(&hspi1);
-            HAL_GPIO_WritePin(CS_PORT, CS_PIN, GPIO_PIN_RESET);
-            return false;
-        }
-
-        __WFI();
-    }
-    return (spi_state == SPI_XFER_OK);
+    HAL_NVIC_SetPriority(ADC_IRQn, 1, 0); /* overrun errors */
+    HAL_NVIC_EnableIRQ(ADC_IRQn);
 }
 
-/* Надсилає команду і забирає 16-бітну відповідь.
-   Повертає false, якщо обмін не вдався або відповідь пошкоджена. */
-static bool sensor_command(uint8_t cmd, uint16_t *value)
+/* ====================== processing ====================== */
+
+static uint32_t sum[CHANNELS];
+static uint32_t frames = 0;
+
+/* Adds one half of the buffer to the running sums */
+static void process_half(const uint16_t *p)
 {
-    uint8_t tx[FRAME_LEN] = {cmd, 0, 0, 0};
-    uint8_t rx[FRAME_LEN] = {0};
 
-    if (!spi_frame(tx, rx))
-    {
-        return false;
-    }
-    HAL_Delay(SLAVE_PREPARE_MS);
 
-    tx[0] = CMD_NOP;
 
-    if (!spi_frame(tx, rx))
-    {
-        return false;
-    }
-    HAL_Delay(SLAVE_PREPARE_MS);
-
-    if (rx[0] != cmd || rx[3] != (uint8_t)(rx[0] ^ rx[1] ^ rx[2] ^ 0xA5))
-    {
-        return false;
-    }
-
-    *value = (uint16_t)((rx[1] << 8) | rx[2]);
-    return true;
 }
 
-/* ====================== програма ====================== */
-
-/* 2345 -> "23.45", -530 -> "-5.30" */
-static void print_temp(int16_t c100)
+static void log_values(void)
 {
-    int32_t a = (c100 < 0) ? -(int32_t)c100 : c100;
-    printf("T=%s%ld.%02ld C\r\n", (c100 < 0) ? "-" : "", (long)(a / 100), (long)(a % 100));
-}
-
-static void read_and_print(void)
-{
-    uint16_t raw;
-
-    if (!sensor_command(CMD_READ_TEMP, &raw))
+    if (frames == 0 || huart2.gState != HAL_UART_STATE_READY)
     {
-        printf("SPI sensor error\r\n");
         return;
     }
 
-    last_temp_c100 = (int16_t)raw;
-    last_valid = true;
-    print_temp(last_temp_c100);
+    uint32_t pot = sum[0] / frames;
+    uint32_t ts = sum[1] / frames;
+    uint32_t vref = sum[2] / frames;
+    if (vref == 0)
+    {
+        return;
+    }
+
+    /* the real supply voltage, calculated from the internal reference */
+    uint32_t vdda_mv = 3300UL * VREFINT_CAL / vref;
+    uint32_t pot_mv = pot * vdda_mv / 4095UL;
+    uint32_t pot_percent = pot * 100UL / 4095UL;
+
+    /* temperature in 0.1 C, raw value rescaled to 3.3 V first */
+    int32_t ts_33 = (int32_t)(ts * vdda_mv / 3300UL);
+    int32_t t10 = 300 + (ts_33 - TS_CAL_30C) * 800 / (TS_CAL_110C - TS_CAL_30C);
+    int32_t t_abs = t10 < 0 ? -t10 : t10;
+
+    int len = snprintf(log_buf, sizeof(log_buf),
+                       "POT raw=%4lu %3lu%% %lu mV | TEMP %s%ld.%ld C | VDDA %lu mV | VREF raw=%lu | frames=%lu errors=%lu\r\n",
+                       (unsigned long)pot, (unsigned long)pot_percent, (unsigned long)pot_mv,
+                       t10 < 0 ? "-" : "", (long)(t_abs / 10), (long)(t_abs % 10),
+                       (unsigned long)vdda_mv, (unsigned long)vref,
+                       (unsigned long)frames, (unsigned long)adc_errors);
+
+    HAL_UART_Transmit_DMA(&huart2, (uint8_t *)log_buf, (uint16_t)len);
+
+    sum[0] = sum[1] = sum[2] = 0;
+    frames = 0;
 }
 
-static void handle_command(const char *cmd)
-{
-    if (strcmp(cmd, "get-log") == 0)
-    {
-        if (last_valid)
-        {
-            print_temp(last_temp_c100);
-        }
-        else
-        {
-            printf("No data yet\r\n");
-        }
-    }
-    else
-    {
-        printf("Unknown command: %s\r\nUse: get-log\r\n", cmd);
-    }
-}
-
-void Error_Handler(void);
+/* ====================== main ====================== */
 
 int main(void)
 {
     HAL_Init();
     GPIO_Init();
+    DMA_Init(); /* before the peripherals that use it */
     UART2_Init();
-    SPI1_Init();
+    ADC1_Init();
 
-    setvbuf(stdout, NULL, _IONBF, 0);
+    /* start once, DMA does the rest */
 
-    printf("SPI temperature sensor demo\r\n");
-
-    uint16_t id = 0;
-    if (sensor_command(CMD_READ_ID, &id) && id == SENSOR_ID)
-    {
-        printf("Sensor found, id = 0x%04X\r\n", id);
-    }
-    else
-    {
-        printf("Sensor not found\r\n");
-    }
+    uint32_t last_log = HAL_GetTick();
 
     while (1)
     {
-        if (cmd_pending)
+        if (half_ready)
         {
-            handle_command(cmd_ready);
-            cmd_pending = false;
+            half_ready = false;
+            process_half(&adc_buf[0]);
         }
-
-        if (update_due)
+        if (full_ready)
         {
-            update_due = false;
-            read_and_print();
+            full_ready = false;
+            process_half(&adc_buf[ADC_BUF_LEN / 2]);
         }
-
-        __WFI();
+        if (HAL_GetTick() - last_log >= LOG_PERIOD_MS)
+        {
+            last_log += LOG_PERIOD_MS;
+            log_values();
+        }
+        __WFI(); /* sleep until the next interrupt */
     }
 }
 
-/* ====================== обробники переривань і callback-и ====================== */
+/* ====================== interrupts ====================== */
 
 #ifdef __cplusplus
 extern "C"
@@ -305,14 +224,17 @@ extern "C"
 #endif
     void SysTick_Handler(void)
     {
-        static uint32_t ms = 0;
-
         HAL_IncTick();
-        if (++ms >= UPDATE_PERIOD_MS)
-        {
-            ms = 0;
-            update_due = true;
-        }
+    }
+
+    void DMA2_Stream0_IRQHandler(void)
+    {
+        HAL_DMA_IRQHandler(&hdma_adc1);
+    }
+
+    void DMA1_Stream6_IRQHandler(void)
+    {
+        HAL_DMA_IRQHandler(&hdma_usart2_tx);
     }
 
     void USART2_IRQHandler(void)
@@ -320,87 +242,37 @@ extern "C"
         HAL_UART_IRQHandler(&huart2);
     }
 
-    void SPI1_IRQHandler(void)
+    void ADC_IRQHandler(void)
     {
-        HAL_SPI_IRQHandler(&hspi1);
+        HAL_ADC_IRQHandler(&hadc1);
     }
 
-    /* кадр передано й прийнято: відпускаємо CS */
-    void HAL_SPI_TxRxCpltCallback(SPI_HandleTypeDef *hspi)
+    /* first half of the buffer is ready */
+    void HAL_ADC_ConvHalfCpltCallback(ADC_HandleTypeDef *hadc)
     {
-        if (hspi->Instance == SPI1)
+        if (hadc->Instance == ADC1)
         {
-            HAL_GPIO_WritePin(CS_PORT, CS_PIN, GPIO_PIN_SET);
-            spi_state = SPI_XFER_OK;
+            half_ready = true;
         }
     }
 
-    void HAL_SPI_ErrorCallback(SPI_HandleTypeDef *hspi)
+    /* second half of the buffer is ready */
+    void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc)
     {
-        if (hspi->Instance == SPI1)
+        if (hadc->Instance == ADC1)
         {
-            HAL_GPIO_WritePin(CS_PORT, CS_PIN, GPIO_PIN_SET);
-            spi_state = SPI_XFER_FAIL;
+            full_ready = true;
         }
     }
 
-    /* Прийнято один байт з UART. Збираємо рядок до CR або LF. */
-    void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+    void HAL_ADC_ErrorCallback(ADC_HandleTypeDef *hadc)
     {
-        if (huart->Instance == USART2)
+        if (hadc->Instance == ADC1)
         {
-            if (rx_byte == '\r' || rx_byte == '\n')
-            {
-                if (cmd_len > 0 && !cmd_pending)
-                {
-                    cmd_buf[cmd_len] = '\0';
-                    memcpy(cmd_ready, cmd_buf, cmd_len + 1);
-                    cmd_pending = true;
-                }
-                cmd_len = 0;
-            }
-            else if (cmd_len < CMD_BUF_LEN - 1)
-            {
-                cmd_buf[cmd_len++] = (char)rx_byte;
-            }
-
-            HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
+            adc_errors++;
+            HAL_ADC_Stop_DMA(hadc);
+            HAL_ADC_Start_DMA(hadc, (uint32_t *)adc_buf, ADC_BUF_LEN);
         }
-    }
-
-    void HAL_UART_ErrorCallback(UART_HandleTypeDef *huart)
-    {
-        if (huart->Instance == USART2)
-        {
-            HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
-        }
-    }
-
-    /* Підключає printf до UART (передача в перериванні) */
-    int _write(int fd, char *ptr, int len)
-    {
-        (void)fd;
-        int sent = 0;
-
-        while (sent < len)
-        {
-            int n = len - sent;
-            if (n > (int)sizeof(tx_buf))
-            {
-                n = (int)sizeof(tx_buf);
-            }
-
-            while (huart2.gState != HAL_UART_STATE_READY)
-            {
-            }
-            for (int i = 0; i < n; i++)
-            {
-                tx_buf[i] = (uint8_t)ptr[sent + i];
-            }
-            HAL_UART_Transmit_IT(&huart2, tx_buf, (uint16_t)n);
-            sent += n;
-        }
-        return len;
     }
 #ifdef __cplusplus
 }
