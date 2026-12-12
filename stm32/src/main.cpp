@@ -16,7 +16,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 
-#define CHANNELS 3        /* pot, temperature, VREFINT */
+#define CHANNELS 3 /* pot, temperature, VREFINT */
 #define FRAMES_PER_HALF 32
 #define ADC_BUF_LEN (2 * FRAMES_PER_HALF * CHANNELS)
 #define LOG_PERIOD_MS 1000U
@@ -65,7 +65,47 @@ static void GPIO_Init(void)
 
 static void DMA_Init(void)
 {
+    __HAL_RCC_DMA1_CLK_ENABLE();
+    __HAL_RCC_DMA2_CLK_ENABLE();
 
+    hdma_adc1.Instance = DMA2_Stream0;
+    hdma_adc1.Init.Channel = DMA_CHANNEL_0;
+    hdma_adc1.Init.Direction = DMA_PERIPH_TO_MEMORY;
+    hdma_adc1.Init.PeriphInc = DMA_PINC_DISABLE;
+    hdma_adc1.Init.MemInc = DMA_MINC_ENABLE;
+    hdma_adc1.Init.PeriphDataAlignment = DMA_PDATAALIGN_HALFWORD;
+    hdma_adc1.Init.MemDataAlignment = DMA_MDATAALIGN_HALFWORD;
+    hdma_adc1.Init.Mode = DMA_CIRCULAR;
+    hdma_adc1.Init.Priority = DMA_PRIORITY_HIGH;
+    hdma_adc1.Init.FIFOMode = DMA_FIFOMODE_DISABLE;
+
+    if (HAL_DMA_Init(&hdma_adc1) != HAL_OK)
+    {
+        Error_Handler();
+    }
+    __HAL_LINKDMA(&hadc1, DMA_Handle, hdma_adc1);
+
+    hdma_usart2_tx.Instance = DMA1_Stream6;
+    hdma_usart2_tx.Init.Channel = DMA_CHANNEL_4;
+    hdma_usart2_tx.Init.Direction = DMA_MEMORY_TO_PERIPH;
+    hdma_usart2_tx.Init.PeriphInc = DMA_PINC_DISABLE;
+    hdma_usart2_tx.Init.MemInc = DMA_MINC_ENABLE;
+    hdma_usart2_tx.Init.PeriphDataAlignment = DMA_PDATAALIGN_BYTE;
+    hdma_usart2_tx.Init.MemDataAlignment = DMA_MDATAALIGN_BYTE;
+    hdma_usart2_tx.Init.Mode = DMA_NORMAL;
+    hdma_usart2_tx.Init.Priority = DMA_PRIORITY_LOW;
+    hdma_usart2_tx.Init.FIFOMode = DMA_FIFOMODE_DISABLE;
+
+    if (HAL_DMA_Init(&hdma_usart2_tx) != HAL_OK)
+    {
+        Error_Handler();
+    }
+    __HAL_LINKDMA(&huart2, hdmatx, hdma_usart2_tx);
+
+    HAL_NVIC_SetPriority(DMA2_Stream0_IRQn, 1, 0);
+    HAL_NVIC_EnableIRQ(DMA2_Stream0_IRQn);
+    HAL_NVIC_SetPriority(DMA1_Stream6_IRQn, 2, 0);
+    HAL_NVIC_EnableIRQ(DMA1_Stream6_IRQn);
 }
 
 static void UART2_Init(void)
@@ -138,9 +178,14 @@ static uint32_t frames = 0;
 /* Adds one half of the buffer to the running sums */
 static void process_half(const uint16_t *p)
 {
-
-
-
+    for (uint32_t i = 0; i < FRAMES_PER_HALF; i++)
+    {
+        for (uint32_t ch = 0 ; ch < CHANNELS; ch++)
+        {
+            sum[ch] += *p++;
+        }
+    }
+    frames += FRAMES_PER_HALF;
 }
 
 static void log_values(void)
@@ -192,6 +237,7 @@ int main(void)
     ADC1_Init();
 
     /* start once, DMA does the rest */
+    HAL_ADC_Start_DMA(&hadc1, (uint32_t *)adc_buf, ADC_BUF_LEN);
 
     uint32_t last_log = HAL_GetTick();
 
