@@ -1,0 +1,15 @@
+{
+  "name": "FreeRTOS",
+  "version": "10.6.2",
+  "build": {
+    "srcDir": ".",
+    "srcFilter": [
+      "-<*>",
+      "+<tasks.c>",
+      "+<list.c>",
+      "+<queue.c>",
+      "+<portable/GCC/ARM_CM4F/port.c>",
+      "+<portable/MemMang/heap_4.c>"
+    ]
+  }
+}
